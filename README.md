@@ -21,21 +21,23 @@ If you suspend while connected to a mobile hotspot and walk away, standard Linux
 ## State Machine Lifecycle
 
 ```mermaid
-flowchart TD
-    LINKED["SLEEP_LINKED (mode=linked)\nAssociated to HOTSPOT_SSID & Suspended\nTriggers: disconnect, magic-packet"]
-    AWAKE["Awake & Disarmed\n(SSH / desktop ready)"]
-    DISC_WAKE["Micro-Wake: AP Loss\nHardware detects disconnect\nSettles for SETTLE_SEC (3s) watching input"]
-    PARKED["SLEEP_PARKED (mode=nd)\nDisconnected & Suspended\nTrigger: net-detect (HOTSPOT_SSID @ 0% CPU)"]
-    ND_WAKE["Micro-Wake: Hotspot Returned\nHardware detects HOTSPOT_SSID\nNetworkManager re-associates\nBag-Cook Guard checks user presence"]
+stateDiagram-v2
+    direction LR
+    SLEEP_LINKED: SLEEP_LINKED (disconnect + magic-packet)
+    AP_LOSS: AP Loss Micro-Wake (3s settle)
+    SLEEP_PARKED: SLEEP_PARKED (net-detect)
+    AP_RETURN: AP Return Micro-Wake (bag-cook guard)
+    AWAKE: Awake & Disarmed
 
-    LINKED -->|"Magic packet or user wake (lid open)"| AWAKE
-    LINKED -->|"Hotspot off / out of range"| DISC_WAKE
-    DISC_WAKE -->|"User input detected"| AWAKE
-    DISC_WAKE -->|"No user input"| PARKED
-    PARKED -->|"User wake (lid open)"| AWAKE
-    PARKED -->|"Hotspot in range"| ND_WAKE
-    ND_WAKE -->|"User input / lid opened"| AWAKE
-    ND_WAKE -->|"No input within RETURN_IDLE_TIMEOUT"| LINKED
+    SLEEP_LINKED --> AP_LOSS: Hotspot off
+    AP_LOSS --> SLEEP_PARKED: No input
+    SLEEP_PARKED --> AP_RETURN: Hotspot back
+    AP_RETURN --> SLEEP_LINKED: Idle timeout
+
+    SLEEP_LINKED --> AWAKE: Magic packet / user
+    AP_LOSS --> AWAKE: User input
+    SLEEP_PARKED --> AWAKE: User wake
+    AP_RETURN --> AWAKE: User input / lid open
 ```
 
 ---
