@@ -1,0 +1,129 @@
+#!/bin/bash
+# /usr/lib/systemd/system-sleep/90-wowlan-hotspot
+# $1 = pre|post ; $2 = suspend|hibernate|hybrid-sleep|suspend-then-hibernate
+case "$2" in
+  suspend|suspend-then-hibernate|hybrid-sleep) ;;
+  *) exit 0 ;;
+esac
+
+CONF="${WOWLAN_CONF:-/etc/wowlan-hotspot.conf}"
+# shellcheck source=/dev/null
+. "$CONF" 2>/dev/null || exit 0
+
+HOTSPOT_SSID="${HOTSPOT_SSID:-}"
+[ -n "$HOTSPOT_SSID" ] || exit 0
+
+RUN="${WOWLAN_RUN:-/run/wowlan-hotspot}"
+ARMED="$RUN/armed"
+MODE="$RUN/mode"
+SYS_ROOT="${WOWLAN_SYS_ROOT:-/sys}"
+RESUME_HANDLER="${WOWLAN_RESUME_HANDLER:-/usr/local/lib/wowlan-hotspot/resume-handler}"
+
+ND_INTERVAL_MS="${ND_INTERVAL_MS:-5000}"
+BASELINE_TRIGGERS="${BASELINE_TRIGGERS-magic-packet}"
+
+log() { logger -t wowlan-hotspot -- "$*"; }
+
+resolve_iface_phy() {
+  local d iface_dir
+  if [ -z "${IFACE:-}" ] || [ "$IFACE" = "auto" ]; then
+    IFACE=""
+    for d in "$SYS_ROOT"/class/net/*/wireless; do
+      [ -d "$d" ] || continue
+      iface_dir="${d%/wireless}"
+      IFACE="${iface_dir##*/}"
+      break
+    done
+  fi
+  if [ -z "${PHY:-}" ] || [ "$PHY" = "auto" ]; then
+    PHY=""
+    if [ -n "${IFACE:-}" ] && [ -r "$SYS_ROOT/class/net/$IFACE/phy80211/name" ]; then
+      read -r PHY < "$SYS_ROOT/class/net/$IFACE/phy80211/name" 2>/dev/null || true
+    fi
+  fi
+}
+
+resolve_iface_phy
+if [ -z "${IFACE:-}" ] || [ -z "${PHY:-}" ]; then
+  log "unable to resolve wireless interface/phy (IFACE='${IFACE:-}' PHY='${PHY:-}'); skipping"
+  exit 0
+fi
+
+ssid() { iw dev "$IFACE" link 2>/dev/null | sed -n 's/^[[:space:]]*SSID: //p'; }
+
+baseline() {
+  if [ -n "$BASELINE_TRIGGERS" ]; then
+    # shellcheck disable=SC2086
+    iw phy "$PHY" wowlan enable $BASELINE_TRIGGERS
+  else
+    iw phy "$PHY" wowlan disable
+  fi
+}
+
+enable_rtw_wow_dbg() {
+  [ "${ENABLE_RTW_WOW_DBG:-1}" = 1 ] || return 0
+  local p="$SYS_ROOT/module/rtw88_core/parameters/debug_mask"
+  if [ -w "$p" ]; then
+    local cur=0
+    [ -r "$p" ] && read -r cur < "$p" 2>/dev/null || true
+    printf '0x%x\n' $(( ${cur:-0} | 0x1000 )) > "$p" 2>/dev/null || true
+  fi
+
+  local lps="$SYS_ROOT/module/rtw88_core/parameters/disable_lps_deep"
+  [ -w "$lps" ] && echo "Y" > "$lps" 2>/dev/null || true
+}
+
+mkdir -p "$RUN"
+
+case "$1" in
+pre)
+  enable_rtw_wow_dbg
+  if [ "${ENABLE_PM_DBG_MSGS:-1}" = 1 ] && [ -w "$SYS_ROOT/power/pm_debug_messages" ]; then
+    echo 1 > "$SYS_ROOT/power/pm_debug_messages" 2>/dev/null || true
+  fi
+
+  for tp in "$SYS_ROOT"/bus/i2c/devices/i2c-ELAN*/power/wakeup; do
+    [ -w "$tp" ] && echo "disabled" > "$tp" 2>/dev/null || true
+  done
+
+  cur=$(ssid)
+  if [ "$cur" = "$HOTSPOT_SSID" ]; then
+    if iw phy "$PHY" wowlan enable disconnect magic-packet; then
+      : > "$ARMED"
+      echo linked > "$MODE"
+    else
+      log "iw (linked) failed"
+      rm -f "$ARMED" "$MODE"
+    fi
+  elif [ -z "$cur" ] && [ -e "$ARMED" ]; then
+    if iw phy "$PHY" wowlan enable net-detect interval "$ND_INTERVAL_MS" matches ssid "$HOTSPOT_SSID"; then
+      echo nd > "$MODE"
+    else
+      log "iw (nd) failed"
+      rm -f "$ARMED" "$MODE"
+    fi
+  else
+    rm -f "$ARMED" "$MODE"
+  fi
+  cur_mode="none"
+  [ -r "$MODE" ] && read -r cur_mode < "$MODE" 2>/dev/null || true
+  log "pre: mode=${cur_mode} assoc='${cur}' wowlan: $(iw phy "$PHY" wowlan show 2>&1 | tr '\n' ' ')"
+  ;;
+
+post)
+  mode=""
+  [ -r "$MODE" ] && read -r mode < "$MODE" 2>/dev/null || true
+  rm -f "$MODE"
+  baseline || log "iw (baseline) failed"
+  case "$mode" in
+    linked|disc|nd)
+      log "post: resumed from mode=$mode; starting resume-handler"
+      systemctl stop wowlan-hotspot-resume.service 2>/dev/null || true
+      systemctl reset-failed wowlan-hotspot-resume.service 2>/dev/null || true
+      systemd-run --no-block --collect --unit=wowlan-hotspot-resume \
+        "$RESUME_HANDLER" "$mode"
+      ;;
+  esac
+  ;;
+esac
+exit 0

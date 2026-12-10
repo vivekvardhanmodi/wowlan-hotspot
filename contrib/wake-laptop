@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# Optional companion script to wake a suspended laptop via WoWLAN magic packet
+# and optionally connect over SSH (works on Termux, Linux, and macOS).
+set -euo pipefail
+
+MAC="${WOWLAN_MAC:-}"
+SSH_HOST="${WOWLAN_SSH_HOST:-}"
+TIMEOUT="${WOWLAN_TIMEOUT:-30}"
+EXTRA_BCAST="${WOWLAN_BROADCAST:-}"
+
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}/wowlan-hotspot/wake-laptop.conf"
+if [ -r "$CONF" ]; then
+  # shellcheck source=/dev/null
+  . "$CONF"
+  MAC="${WOWLAN_MAC:-${MAC:-}}"
+  SSH_HOST="${WOWLAN_SSH_HOST:-${SSH_HOST:-}}"
+  TIMEOUT="${WOWLAN_TIMEOUT:-${TIMEOUT:-30}}"
+  EXTRA_BCAST="${WOWLAN_BROADCAST:-${EXTRA_BCAST:-}}"
+fi
+
+usage() {
+  cat <<'EOF'
+Usage: wake-laptop --mac <AA:BB:CC:DD:EE:FF> [OPTIONS]
+
+Send Wake-on-WLAN magic packets to wake your laptop, and optionally wait for SSH.
+
+Options:
+  --mac <MAC>          Target Wi-Fi MAC address (or set WOWLAN_MAC)
+  --ssh <HOST>         SSH host/alias to connect to once awake (optional)
+  --timeout <SEC>      SSH wait timeout in seconds (default: 30)
+  --broadcast <IP>     Additional broadcast/unicast IP target (optional)
+  -h, --help           Show this help message
+
+Config file (optional):
+  ~/.config/wowlan-hotspot/wake-laptop.conf
+    MAC="aa:bb:cc:dd:ee:ff"
+    SSH_HOST="my-laptop"
+    TIMEOUT=30
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --mac)       MAC="${2:?--mac requires a value}"; shift 2 ;;
+    --mac=*)     MAC="${1#*=}"; shift ;;
+    --ssh)       SSH_HOST="${2:?--ssh requires a value}"; shift 2 ;;
+    --ssh=*)     SSH_HOST="${1#*=}"; shift ;;
+    --timeout)   TIMEOUT="${2:?--timeout requires a value}"; shift 2 ;;
+    --timeout=*) TIMEOUT="${1#*=}"; shift ;;
+    --broadcast) EXTRA_BCAST="${EXTRA_BCAST:+$EXTRA_BCAST }${2:?--broadcast requires a value}"; shift 2 ;;
+    -h|--help)   usage; exit 0 ;;
+    *)           echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
+  esac
+done
+
+if [ -z "$MAC" ]; then
+  echo "Error: target MAC address is required (--mac or WOWLAN_MAC)." >&2
+  usage >&2
+  exit 1
+fi
+
+if ! [[ "$TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
+  echo "Error: --timeout must be a positive integer (got: $TIMEOUT)." >&2
+  exit 1
+fi
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "Error: python3 is required." >&2
+  exit 1
+fi
+
+echo "[*] Broadcasting Wake-on-WLAN magic packet to ${MAC}..."
+
+python3 - "$MAC" "$EXTRA_BCAST" <<'PY'
+import fcntl
+import re
+import socket
+import struct
+import sys
+
+mac_raw = sys.argv[1].strip()
+extra_targets = sys.argv[2].split() if len(sys.argv) > 2 else []
+
+hex_mac = re.sub(r'[:-]', '', mac_raw)
+if not re.fullmatch(r'[0-9a-fA-F]{12}', hex_mac):
+    print(f"Error: invalid MAC address: {mac_raw}", file=sys.stderr)
+    sys.exit(1)
+
+packet = b'\xff' * 6 + bytes.fromhex(hex_mac) * 16
+candidates = ['ap0', 'wlan0', 'swlan0', 'wlan1', 'tethering', 'rndis0', 'eth0', 'en0', 'wlo1']
+
+targets = set(['255.255.255.255'])
+for t in extra_targets:
+    targets.add(t)
+
+try:
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    for iface in candidates:
+        try:
+            ip = socket.inet_ntoa(fcntl.ioctl(
+                probe.fileno(), 0x8915, struct.pack('256s', iface[:15].encode('ascii'))
+            )[20:24])
+            mask = socket.inet_ntoa(fcntl.ioctl(
+                probe.fileno(), 0x891b, struct.pack('256s', iface[:15].encode('ascii'))
+            )[20:24])
+            ip_int = struct.unpack('!I', socket.inet_aton(ip))[0]
+            mask_int = struct.unpack('!I', socket.inet_aton(mask))[0]
+            bcast = socket.inet_ntoa(struct.pack('!I', ip_int | (~mask_int & 0xffffffff)))
+            targets.add(bcast)
+            print(f"    -> Interface {iface} ({ip} -> {bcast})")
+        except OSError:
+            pass
+    probe.close()
+except Exception:
+    pass
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+sent = 0
+for target in sorted(targets):
+    for port in (9, 7):
+        try:
+            sock.sendto(packet, (target, port))
+            sent += 1
+        except OSError as exc:
+            print(f"    [warn] {target}:{port}: {exc}", file=sys.stderr)
+sock.close()
+
+if sent == 0:
+    print("Error: failed to send any magic packets.", file=sys.stderr)
+    sys.exit(1)
+PY
+
+if [ -z "$SSH_HOST" ]; then
+  echo "[+] Magic packet sent."
+  exit 0
+fi
+
+echo "[*] Waiting for ${SSH_HOST} to wake up and accept SSH (timeout: ${TIMEOUT}s)..."
+START_TIME=$(date +%s)
+while true; do
+  if ssh -q -o BatchMode=yes -o ConnectTimeout=1 "$SSH_HOST" exit 2>/dev/null; then
+    break
+  fi
+  NOW=$(date +%s)
+  ELAPSED=$((NOW - START_TIME))
+  if [ "$ELAPSED" -ge "$TIMEOUT" ]; then
+    echo ""
+    echo "[-] Timeout: ${SSH_HOST} did not respond within ${TIMEOUT}s." >&2
+    exit 1
+  fi
+  printf "."
+  sleep 0.5
+done
+
+echo ""
+echo "[+] ${SSH_HOST} is awake! Connecting..."
+exec ssh "$SSH_HOST"

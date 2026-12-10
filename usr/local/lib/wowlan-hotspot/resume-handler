@@ -1,0 +1,160 @@
+#!/bin/bash
+# /usr/local/lib/wowlan-hotspot/resume-handler
+# Invoked as: resume-handler <linked|disc|nd>
+CONF="${WOWLAN_CONF:-/etc/wowlan-hotspot.conf}"
+# shellcheck source=/dev/null
+. "$CONF" || exit 1
+
+MODE="${1:-linked}"
+RUN="${WOWLAN_RUN:-/run/wowlan-hotspot}"
+ARMED="$RUN/armed"
+SYS_ROOT="${WOWLAN_SYS_ROOT:-/sys}"
+
+DEPART_TIMEOUT="${DEPART_TIMEOUT:-45}"
+SETTLE_SEC="${SETTLE_SEC:-3}"
+RETURN_IDLE_TIMEOUT="${RETURN_IDLE_TIMEOUT:-30}"
+PHANTOM_IDLE_TIMEOUT="${PHANTOM_IDLE_TIMEOUT:-5}"
+
+log()    { logger -t wowlan-hotspot -- "$*"; }
+disarm() { rm -f "$ARMED"; log "$*"; exit 0; }
+suspend_now() { exec systemctl --no-block suspend; }
+
+WATCH="${WOWLAN_WATCH:-/usr/local/bin/wowlan-watch}"
+if [ ! -x "$WATCH" ]; then
+  WATCH="$(command -v wowlan-watch 2>/dev/null || true)"
+fi
+if [ -z "$WATCH" ] || [ ! -x "$WATCH" ]; then
+  disarm "wowlan-watch binary not found or not executable -> disarm"
+fi
+
+resolve_iface() {
+  local d iface_dir
+  if [ -z "${IFACE:-}" ] || [ "$IFACE" = "auto" ]; then
+    IFACE=""
+    for d in "$SYS_ROOT"/class/net/*/wireless; do
+      [ -d "$d" ] || continue
+      iface_dir="${d%/wireless}"
+      IFACE="${iface_dir##*/}"
+      break
+    done
+  fi
+}
+
+is_lid_closed() {
+  local line
+  for f in "${WOWLAN_LID_DIR:-/proc/acpi/button/lid}"/*/state; do
+    [ -r "$f" ] && read -r _ line < "$f" && [ "$line" = "closed" ] && return 0
+  done
+  return 1
+}
+
+[ -e "$ARMED" ] || exit 0
+resolve_iface
+
+wake_src=$("$WATCH" wake-reason 2>/dev/null || echo "unknown")
+lid_state="open"
+is_lid_closed && lid_state="closed"
+log "resume mode=$MODE wake_src=$wake_src lid=$lid_state"
+
+if [ "$wake_src" = "wifi-magic" ]; then
+  disarm "wake_src=wifi-magic -> remote magic packet wake -> disarm immediately"
+fi
+
+if [ "$wake_src" = "user" ]; then
+  if [ "$lid_state" = "open" ]; then
+    disarm "wake_src=user with lid open -> manual wake -> disarm immediately"
+  else
+    log "wake_src=user but lid is CLOSED -> possible phantom wake in bag, verifying presence"
+  fi
+fi
+
+case "$MODE" in
+  linked|disc)
+    if [ "$wake_src" = "wifi-disc" ]; then
+      log "firmware confirmed disconnect wake; settling for ${SETTLE_SEC}s"
+    elif [ "$wake_src" = "user" ] && [ "$lid_state" = "closed" ]; then
+      log "phantom wake with lid closed while linked; settling for ${SETTLE_SEC}s"
+    else
+      if [ -z "${IFACE:-}" ]; then
+        disarm "no wireless interface resolved for wait-disc -> disarm"
+      fi
+      "$WATCH" wait-disc "$IFACE" "$DEPART_TIMEOUT"
+      res=$?
+      case $res in
+        0) log "Wi-Fi disconnected; settling for ${SETTLE_SEC}s" ;;
+        1) disarm "hotspot still present after ${DEPART_TIMEOUT}s -> disarm" ;;
+        2) disarm "user interaction detected while waiting for disconnect -> disarm" ;;
+        *) disarm "wait-disc failed (code=$res) -> disarm" ;;
+      esac
+    fi
+
+    if [ "$SETTLE_SEC" -gt 0 ] 2>/dev/null; then
+      if [ "$lid_state" = "closed" ]; then
+        sleep "$SETTLE_SEC"
+        if ! is_lid_closed; then
+          disarm "lid opened during ${SETTLE_SEC}s settle -> disarm"
+        fi
+      elif "$WATCH" wait-input "$SETTLE_SEC" 2>/dev/null; then
+        disarm "user interaction during ${SETTLE_SEC}s settle -> disarm"
+      fi
+    fi
+
+    [ -e "$ARMED" ] || exit 0
+    if [ "$wake_src" = "user" ] && [ "$lid_state" = "closed" ]; then
+      log "re-suspending into linked sleep (SLEEP_LINKED)"
+    else
+      log "re-suspending into net-detect park (SLEEP_PARKED)"
+    fi
+    suspend_now
+    ;;
+
+  nd)
+    if [ "$wake_src" = "unknown" ] && [ -n "${IFACE:-}" ] && [ -r "$SYS_ROOT/class/net/$IFACE/operstate" ]; then
+      read -r oper < "$SYS_ROOT/class/net/$IFACE/operstate"
+      if [ "$oper" = "down" ] && [ "$lid_state" = "open" ]; then
+        disarm "wake_src=unknown and $IFACE is down with lid open -> manual wake -> disarm"
+      fi
+    fi
+
+    if [ "$lid_state" = "closed" ]; then
+      if [ "$wake_src" = "wifi-nd" ]; then
+        log "hotspot detected while in bag; settling for ${RETURN_IDLE_TIMEOUT}s"
+        if [ "$RETURN_IDLE_TIMEOUT" -gt 0 ] 2>/dev/null; then
+          sleep "$RETURN_IDLE_TIMEOUT"
+        fi
+        if ! is_lid_closed; then
+          disarm "lid opened during ${RETURN_IDLE_TIMEOUT}s settle -> disarm"
+        fi
+        [ -e "$ARMED" ] || exit 0
+        log "re-suspending into linked sleep (SLEEP_LINKED)"
+      else
+        log "phantom wake with lid closed in net-detect mode; checking presence for ${PHANTOM_IDLE_TIMEOUT}s"
+        if [ "$PHANTOM_IDLE_TIMEOUT" -gt 0 ] 2>/dev/null; then
+          sleep "$PHANTOM_IDLE_TIMEOUT"
+        fi
+        if ! is_lid_closed; then
+          disarm "lid opened during ${PHANTOM_IDLE_TIMEOUT}s phantom settle -> disarm"
+        fi
+        [ -e "$ARMED" ] || exit 0
+        log "no user input for ${PHANTOM_IDLE_TIMEOUT}s after net-detect wake -> re-suspending"
+      fi
+      suspend_now
+    else
+      wait_time="$RETURN_IDLE_TIMEOUT"
+      log "monitoring for user presence for ${wait_time}s (bag-cook guard, 0% CPU)"
+      if [ "$wait_time" -gt 0 ] 2>/dev/null; then
+        if "$WATCH" wait-input "$wait_time" 2>/dev/null; then
+          disarm "user interaction detected after net-detect wake -> cycle complete, staying awake"
+        fi
+      fi
+
+      [ -e "$ARMED" ] || exit 0
+      log "no user input for ${wait_time}s after net-detect wake -> re-suspending"
+      suspend_now
+    fi
+    ;;
+
+  *)
+    disarm "unknown mode=$MODE -> disarm"
+    ;;
+esac

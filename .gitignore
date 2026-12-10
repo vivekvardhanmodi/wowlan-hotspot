@@ -1,0 +1,6 @@
+# Build artifacts
+usr/local/bin/wowlan-watch
+*.o
+
+# Local user configuration (copy from etc/wowlan-hotspot.conf.example)
+etc/wowlan-hotspot.conf

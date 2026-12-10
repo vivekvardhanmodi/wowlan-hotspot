@@ -1,0 +1,12 @@
+.*\.md$
+.*\.json$
+.*\.example$
+^/tests$
+^/contrib$
+^/usr/src$
+^/Makefile$
+^/install\.sh$
+^/LICENSE$
+^\.gitignore$
+^\.git$
+^\.github$

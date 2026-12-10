@@ -1,0 +1,27 @@
+# /etc/wowlan-hotspot.conf
+# Configuration for wowlan-hotspot
+
+# Exact SSID of the mobile hotspot to track (required).
+# Example: HOTSPOT_SSID="MyPhoneHotspot"
+HOTSPOT_SSID=""
+
+# Wireless interface and PHY name. Set to "auto" to detect automatically,
+# or specify explicitly (e.g. IFACE="wlo1", PHY="phy0").
+IFACE="auto"
+PHY="auto"
+
+# Hardware scan interval in milliseconds during parked net-detect sleep.
+ND_INTERVAL_MS=5000
+
+# WoWLAN triggers restored after every resume; "" disables WoWLAN on resume.
+BASELINE_TRIGGERS="magic-packet"
+
+# Timing (seconds)
+DEPART_TIMEOUT=45                   # max wait for link drop after an unknown disconnect wake
+SETTLE_SEC=3                        # pause after link drop before re-suspending into net-detect
+RETURN_IDLE_TIMEOUT=30              # after net-detect wake, re-suspend if no user input in this window
+PHANTOM_IDLE_TIMEOUT=5              # after closed-lid phantom wake, settle window before re-suspending
+
+# Driver/kernel wake discrimination knobs
+ENABLE_RTW_WOW_DBG=1                # set bit 0x1000 (RTW_DBG_WOW) and disable_lps_deep=Y if rtw88_core is loaded
+ENABLE_PM_DBG_MSGS=1                # set /sys/power/pm_debug_messages=1 (required for per-cycle /dev/kmsg reset markers on no_console_suspend)

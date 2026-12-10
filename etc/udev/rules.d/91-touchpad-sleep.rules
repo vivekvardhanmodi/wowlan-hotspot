@@ -1,0 +1,2 @@
+# Disable touchpad wakeup so physical pressure / bag flex does not wake sleeping laptop
+SUBSYSTEM=="i2c", ATTR{name}=="ELAN*", ATTR{power/wakeup}="disabled"
