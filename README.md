@@ -21,23 +21,22 @@ If you suspend while connected to a mobile hotspot and walk away, standard Linux
 ## State Machine Lifecycle
 
 ```mermaid
-stateDiagram-v2
-    direction LR
-    SLEEP_LINKED: SLEEP_LINKED (disconnect + magic-packet)
-    AP_LOSS: AP Loss Micro-Wake (3s settle)
-    SLEEP_PARKED: SLEEP_PARKED (net-detect)
-    AP_RETURN: AP Return Micro-Wake (bag-cook guard)
-    AWAKE: Awake & Disarmed
+flowchart TD
+    LINKED["SLEEP_LINKED<br/>disconnect · magic-packet"]
+    DISC["AP Loss Micro-Wake<br/>3s settle"]
+    PARKED["SLEEP_PARKED<br/>net-detect scan"]
+    ND["AP Return Micro-Wake<br/>re-associate · bag-cook guard"]
+    AWAKE["Awake & Disarmed<br/>SSH / desktop ready"]
 
-    SLEEP_LINKED --> AP_LOSS: Hotspot off
-    AP_LOSS --> SLEEP_PARKED: No input
-    SLEEP_PARKED --> AP_RETURN: Hotspot back
-    AP_RETURN --> SLEEP_LINKED: Idle timeout
+    LINKED -->|Hotspot off| DISC
+    DISC -->|No input| PARKED
+    PARKED -->|Hotspot back| ND
+    ND -->|Idle timeout| LINKED
 
-    SLEEP_LINKED --> AWAKE: Magic packet / user
-    AP_LOSS --> AWAKE: User input
-    SLEEP_PARKED --> AWAKE: User wake
-    AP_RETURN --> AWAKE: User input / lid open
+    LINKED -->|Magic packet / user| AWAKE
+    DISC -->|User input| AWAKE
+    PARKED -->|User wake| AWAKE
+    ND -->|Input / lid open| AWAKE
 ```
 
 ---
